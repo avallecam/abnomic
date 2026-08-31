@@ -16,6 +16,7 @@ proteínas”.
 
 -   take a look at the approved
     [project](https://github.com/avallecam/abnomic/blob/main/01-project.pdf)
+-   learn to reproduce this workflow with four tutorials on [how to analyze microarray data](https://github.com/avallecam/bioinfo2017)
 
 ## To-Do
 
