@@ -34,6 +34,41 @@ library(compareGroups)
 theme_set(theme_bw())
 ```
 
+`unite_dotwhiskers()` is broken under current rlang/stringr: internally it
+calls `str_c("unite1_", .data)`, and `.data` is now an rlang pronoun that `str_c()`
+rejects. This is a like-for-like local replacement, producing the same
+`<var>unite1_` / `<var>unite2_` columns.
+
+```{r}
+unite_dotwhiskers <- function(data, variable_dot, variable_low, variable_upp,
+                              digits_dot = 3, digits_low = 2, digits_upp = 3,
+                              decimal_to_percent = TRUE) {
+  c_var <- rlang::enquo(variable_dot)
+  name_01 <- stringr::str_c(rlang::as_name(c_var), "unite1_")
+  name_02 <- stringr::str_c(rlang::as_name(c_var), "unite2_")
+
+  out <- data %>%
+    mutate(estim_tab = {{ variable_dot }},
+           cilow_tab = {{ variable_low }},
+           ciupp_tab = {{ variable_upp }})
+
+  if (isTRUE(decimal_to_percent)) {
+    out <- out %>%
+      mutate(across(c(estim_tab, cilow_tab, ciupp_tab), ~ .x * 100))
+  }
+
+  out %>%
+    mutate(estim_tab = format(estim_tab, digits = digits_dot),
+           cilow_tab = format(cilow_tab, digits = digits_low),
+           ciupp_tab = format(ciupp_tab, digits = digits_upp)) %>%
+    mutate(across(c(estim_tab, cilow_tab, ciupp_tab),
+                  ~ if_else(stringr::str_detect(.x, "NA"), NA_character_, .x))) %>%
+    mutate(!!name_01 := stringr::str_c(estim_tab, " (", cilow_tab, " - ", ciupp_tab, ")"),
+           !!name_02 := stringr::str_c(estim_tab, "\n(", cilow_tab, " - ", ciupp_tab, ")")) %>%
+    select(-estim_tab, -cilow_tab, -ciupp_tab)
+}
+```
+
 ## read eset data
 
 ```{r}
@@ -112,7 +147,7 @@ td <- topTable(eb, coef = 2, # default: slope
                #genelist = NULL,  # no fit$gene
                number = Inf, # show all the hipothesis
                confint=0.95) %>% 
-  rownames_to_column() %>% as.tbl() %>% 
+  rownames_to_column() %>% as_tibble() %>% # as.tbl() defunct in dplyr 1.0+
   dplyr::rename(ID=rowname) %>% 
   arrange(P.Value) %>% 
   dplyr::mutate(p.order = seq(n())) %>% 
@@ -144,7 +179,7 @@ td %>%
 td %>% 
   arrange(P.Value) %>% 
   filter(P.Value<0.05) %>% 
-  serosurvey::unite_dotwhiskers(variable_dot = logFC,
+  unite_dotwhiskers(variable_dot = logFC,
                                 variable_low = CI.L,
                                 variable_upp = CI.R,
                                 digits_dot = 2,
@@ -868,7 +903,10 @@ j <- fin %>%
   filter(!(sample=="LIM2071")) %>% #remove because outlier
   t.test(sample_freq ~ episodio_previo, 
          data = ., var.equal=FALSE) %>% 
-  broom::tidy() #%>% format(digits=3)
+  broom::tidy() %>% #%>% format(digits=3)
+  mutate(test = "breadth",
+         note = "LIM2071 removed as outlier; Welch test (var.equal = FALSE)") %>% 
+  select(test, everything())
 
 ## Primero, Prueba de Hipótesis para comparar varianzas:
 #fin %>% var.test(sample_mean ~ episodio_previo, data = .) %>% broom::tidy()
@@ -878,7 +916,31 @@ j <- fin %>%
 k <- fin %>% 
   t.test(sample_mean ~ episodio_previo, 
          data = ., var.equal=TRUE) %>% 
-  broom::tidy() #%>% format(digits=3)
+  broom::tidy() %>% #%>% format(digits=3)
+  mutate(test = "intensity",
+         note = "all samples; equal variance assumed (var.equal = TRUE)") %>% 
+  select(test, everything())
+```
+
+##### subject-level tables
+
+Counterpart of `12-tab04`/`12-tab05` (severe adjusted) and `15-tab04`/`15-tab05`
+(severe unadjusted). The two t-tests are exported exactly as computed above, so the
+p-values match those shown on `04-fig21`; the `note` column records that the breadth
+test drops the LIM2071 outlier and does not assume equal variance, while the
+intensity test uses all samples and assumes equal variance.
+
+```{r}
+fin %>% 
+  compareGroups(formula = episodio_previo ~ sample_freq + sample_mean,
+                data = .) %>% 
+  createTable(sd.type = 2,digits = 2) %>% 
+  export2xls("table/13-tab05-episode_compare-subject_response.xls")
+
+j %>% 
+  union_all(k) %>% 
+  writexl::write_xlsx(
+    "table/13-tab04-episode_compare-subject_response.xlsx")
 ```
 
 ```{r, fig.height=6, fig.width=3}
