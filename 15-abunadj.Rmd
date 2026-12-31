@@ -1,0 +1,1255 @@
+---
+title: "15-abunadj"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+options(biobroom.return = "data.frame") # biobroom calls dplyr::tbl_df(), now defunct
+```
+
+## purpose
+
+Unadjusted (crude) severe vs non-severe comparison, at both levels, in one figure.
+
+This is the severe counterpart of `04-fig21-exposure_compare-mix-subject_antigen.png`
+(built in `13-abepisode.Rmd`), and the unadjusted counterpart of the severe figures in
+`12-absevere.Rmd`.
+
+Difference with `12-absevere.Rmd`: that script models `~ sev_WHO + expo_CAT`, i.e. it
+adjusts the antigen-level comparison for previous-episode category, while its subject-level
+panels are crude. Here **all four panels are unadjusted**: the model is `~ sev_WHO` only.
+
+Outputs of this script use the `04-fig30-severe_unadjusted-*` series, so they are never
+confused with the adjusted `04-fig06` / `04-fig07` severe figures.
+
+## dependencies
+
+```{r, warning=FALSE, message=FALSE}
+library(tidyverse)
+library(broom)
+library(biobroom)
+library(ggrepel)
+
+library(Biobase)     #ExpressionSet
+library(genefilter)  #DataCondensation
+library(limma)       #DifferentialAnalysisOfGenes
+
+library(patchwork)
+library(qvalue)
+
+library(compareGroups)
+library(gplots)
+library(viridis)
+# NOTE: Rmisc is NOT attached on purpose - it loads plyr, which masks
+# dplyr's mutate/summarise/arrange/rename/count and breaks tidy evaluation.
+# The ported code calls it as Rmisc:: , exactly as 12-absevere.Rmd does.
+library(NMF)        #aheatmap
+
+theme_set(theme_bw())
+```
+
+## local helper
+
+`unite_dotwhiskers()` is broken under current rlang/stringr: internally it
+calls `str_c("unite1_", .data)`, and `.data` is now an rlang pronoun that `str_c()`
+rejects. The same call fails in `12-absevere.Rmd` and `13-abepisode.Rmd`.
+This is a like-for-like local replacement, producing the same
+`<var>unite1_` / `<var>unite2_` columns.
+
+```{r}
+unite_dotwhiskers <- function(data, variable_dot, variable_low, variable_upp,
+                              digits_dot = 3, digits_low = 2, digits_upp = 3,
+                              decimal_to_percent = TRUE) {
+  c_var <- rlang::enquo(variable_dot)
+  name_01 <- stringr::str_c(rlang::as_name(c_var), "unite1_")
+  name_02 <- stringr::str_c(rlang::as_name(c_var), "unite2_")
+
+  out <- data %>%
+    mutate(estim_tab = {{ variable_dot }},
+           cilow_tab = {{ variable_low }},
+           ciupp_tab = {{ variable_upp }})
+
+  if (isTRUE(decimal_to_percent)) {
+    out <- out %>%
+      mutate(across(c(estim_tab, cilow_tab, ciupp_tab), ~ .x * 100))
+  }
+
+  out %>%
+    mutate(estim_tab = format(estim_tab, digits = digits_dot),
+           cilow_tab = format(cilow_tab, digits = digits_low),
+           ciupp_tab = format(ciupp_tab, digits = digits_upp)) %>%
+    mutate(across(c(estim_tab, cilow_tab, ciupp_tab),
+                  ~ if_else(stringr::str_detect(.x, "NA"), NA_character_, .x))) %>%
+    mutate(!!name_01 := stringr::str_c(estim_tab, " (", cilow_tab, " - ", ciupp_tab, ")"),
+           !!name_02 := stringr::str_c(estim_tab, "\n(", cilow_tab, " - ", ciupp_tab, ")")) %>%
+    select(-estim_tab, -cilow_tab, -ciupp_tab)
+}
+```
+
+## read eset data
+
+```{r}
+eset.VIVAX.SEV.FILTER <-
+  readr::read_rds("data/04-eset_vivax_sev_filter.rds")
+
+# `all` and `lg` are only used to label genes in the volcano plot
+all <-
+  readr::read_rds("data/04-listgen-microarray_chip-raw.rds")
+
+lg <- readr::read_csv("data/04-listgen-raw.csv")
+
+# number of top-reactive antigens, from 14-abextras.Rmd
+pareto_n <- readr::read_rds("data/14-pareto_n.rds")
+```
+
+## data preparation
+
+```{r}
+eset <- eset.VIVAX.SEV.FILTER
+pData(eset) %>% glimpse()
+```
+
+```{r}
+# set reference using relevel.
+# applied to eset.VIVAX.SEV.FILTER itself, so that the later sections which
+# reset `eset <- eset.VIVAX.SEV.FILTER` (ported from 12-absevere.Rmd) keep it.
+table(eset$sev_WHO) # debe ser: control (fct referencia) vs caso
+eset.VIVAX.SEV.FILTER$sev_WHO <-
+  relevel(eset.VIVAX.SEV.FILTER$sev_WHO, ref = "no_severo")
+eset <- eset.VIVAX.SEV.FILTER
+table(eset$sev_WHO) # debe ser: control (fct referencia) vs caso
+
+# NOTE: all 60 samples are kept here.
+# `episodio_previo` is not in the unadjusted model, so the sample with a missing
+# value for it (LIM2017) does not need to be dropped.
+# Activate the line below to restrict to the same 59 samples used by the
+# adjusted analysis in 12-absevere.Rmd, if a like-for-like contrast is wanted
+# (apply to eset.VIVAX.SEV.FILTER so the later resets inherit it):
+# eset.VIVAX.SEV.FILTER <- eset.VIVAX.SEV.FILTER[,(rowSums(is.na(pData(eset.VIVAX.SEV.FILTER)["episodio_previo"]))==0)]
+# eset <- eset.VIVAX.SEV.FILTER
+
+dim(eset) # expected: 394 features x 60 samples
+```
+
+## 1. Antigen level: unadjusted differential reactivity
+
+### Matrix + Linear model + eBayes
+
+```{r}
+# unadjusted: severity only, no expo_CAT confounder term
+design <- model.matrix(~ sev_WHO,
+                       data = eset)
+colnames(design)
+fit <- lmFit(eset, design)
+eb <- eBayes(fit)
+topTable(eb, coef = "sev_WHOsevero") %>% rownames_to_column()
+```
+
+```{r}
+# tidy toptable
+td <- topTable(eb,
+               coef = "sev_WHOsevero",
+               sort.by =NULL, resort.by =NULL,
+               number = Inf, # show all the hipothesis
+               confint=0.95) %>%
+  rownames_to_column() %>%
+  as_tibble() %>%
+  dplyr::rename(ID=rowname) %>%
+  arrange(P.Value) %>%
+  dplyr::mutate(p.order = seq(n())) %>%
+  mutate(significance=if_else(adj.P.Val<0.05,
+                              "FDR<0.05","not sig.")) %>%
+  inner_join(
+    biobroom::tidy.ExpressionSet(eset,addPheno = TRUE) %>%
+               group_by(gene,sev_WHO) %>%
+               dplyr::summarise(mean_group=mean(value)) %>%
+               ungroup() %>%
+               spread(sev_WHO,mean_group) %>%
+               dplyr::rename(ID=gene),
+             by="ID")
+
+td
+```
+
+```{r}
+# higher criticism threshold for the p value histogram
+hc_threshold <- qbinom(p = 0.95,
+                       size = nrow(td),
+                       prob = 0.05)
+hc_threshold
+```
+
+```{r}
+# kept for filename parity with 12-absevere.Rmd / 13-abepisode.Rmd.
+# the non-parametric (rank-based) variant is not implemented in this script.
+set_non_parametric <- FALSE
+```
+
+
+## 3. Antigen-level results table
+
+Writes `15-tab03`.
+
+```{r}
+td %>% 
+  arrange(P.Value) %>% 
+  filter(P.Value<0.05)
+
+td %>% 
+  arrange(P.Value) %>% 
+  filter(P.Value<0.05) %>% 
+  unite_dotwhiskers(variable_dot = logFC,
+                                variable_low = CI.L,
+                                variable_upp = CI.R,
+                                digits_dot = 2,
+                                digits_low = 1,
+                                digits_upp = 1,
+                                decimal_to_percent = F) %>% 
+  select(ID,Gene.ID,Description,
+         AveExpr,
+         no_severo,severo, # outcome
+         logFCunite1_,P.Value,adj.P.Val,
+         everything()) %>% 
+  # add plasmo db annotation to 
+  # update description names and
+  # add protein characteristics in one table
+  left_join(all) %>% 
+  # select(Gene.ID,#Description,
+  #        Product.Description,Gene.Name) %>%
+  # mutate(Gene.Name=replace_na(Gene.Name,"")) %>% 
+  mutate(product_description = case_when(
+    is.na(Gene.Name) ~ Product.Description,
+    !is.na(Gene.Name) ~ str_c(Product.Description," (",Gene.Name,")")
+  )) %>% 
+  # replace Description (original from AD chips) with 
+  # PlasmoDB annotations
+  select(-Description) %>% 
+  select(ID,Gene.ID,product_description,everything()) %>% 
+  # unnecesary columns
+  select(-Species,-logFC,-CI.L,-CI.R,-t,
+         -B,-significance,-logFCunite2_,
+         -Product.Description,-Gene.Name) %>% 
+  # view()
+  writexl::write_xlsx(
+    paste0("table/15-tab03-severe_unadjusted-pvalue_results-np_",
+                             set_non_parametric,".xlsx"))
+  # writexl::write_xlsx(
+```
+
+
+## 4. Figure 32 — p-value histogram + volcano
+
+Counterpart of `04-fig22` (exposure) and `04-fig07` (severe adjusted).
+
+```{r, fig.height=6, fig.width=3}
+
+adj_pval_limit <- td %>% 
+  dplyr::count(adj.P.Val) %>% 
+  arrange(adj.P.Val) %>% 
+  top_n(n = -2,wt = adj.P.Val) %>% 
+  pull(adj.P.Val) %>% 
+  pluck(2) %>% 
+  round(digits = 2)
+
+severe_plot02_b <- td %>% 
+  ggplot(aes(logFC,-log10(P.Value))) +
+  geom_point(aes(colour=adj.P.Val)) + 
+  # scale_color_continuous(type = "viridis") +
+  colorspace::scale_color_continuous_sequential(
+    # name="Mean\nantigen\nreactivity",
+    palette = "Viridis",
+    end = 0.9,
+    # begin = 0.2#,
+    rev = FALSE
+  ) +
+  # scale_color_binned(type = "viridis",show.limits = TRUE) +
+  ggrepel::geom_text_repel(
+    data = td %>% 
+      filter((adj.P.Val<=adj_pval_limit)) %>% 
+      inner_join(all, by="Gene.ID") %>% 
+      inner_join(lg %>% 
+                   dplyr::rename(seg.num=n), 
+                 by="Gene.ID")  %>% 
+      mutate(newname=case_when(
+        is.na(Gene.Name) ~ Gene.ID,
+        TRUE ~ Gene.Name
+      )),
+    aes(label=newname), 
+    force        = 0.5,
+    nudge_x      = -1,
+    direction    = "y",
+    hjust        = 1,
+    segment.size = 0.2,
+    size = 3#,
+    # force = 15,
+    # direction = "x",
+    # box.padding = unit(4, "lines"),
+    # point.padding = unit(.5, "lines")
+  ) + 
+  theme_bw() +
+  labs(x = expression(log[2]~fold~change),
+       y = expression(-log[10](p~value)), 
+       color = "BH\nadjusted\np value") +
+  geom_hline(aes(yintercept=-log10(0.05)), lty=3)+
+  geom_vline(aes(xintercept=-1), lty=3) +
+  geom_vline(aes(xintercept=1), lty=3)
+
+# severe_plot02_b
+
+severe_antigen_a <- td %>% 
+  ggplot(aes(P.Value)) +
+  geom_histogram(breaks=seq(0, 1, by = .05)) +
+  scale_x_continuous(breaks=seq(0, 1, by = .2)) +
+  geom_vline(aes(xintercept=0.05), lty=3, col="red") +
+  geom_hline(aes(yintercept=hc_threshold), lty=1, col="red") +
+  labs(x = "p value", y = "Frequency") 
+
+severe_antigen_b <- severe_plot02_b
+
+severe_antigen_a +
+  severe_antigen_b +
+  patchwork::plot_annotation(#title = "Non-severe vs Severe",
+                             tag_levels = "A")
+ggsave(
+  paste0("figure/04-fig32-severe_unadjusted-pvalue_histogram-np_",
+                             set_non_parametric,".png"),
+       height = 3,width = 6,dpi = "retina")
+```
+
+
+## 5. Differentially reactive antigens
+
+```{r}
+sev_d <- td %>% 
+  filter(#adj.P.Val<0.05 &
+           P.Value<0.05 #& 
+           #logFC>1 & 
+           #no_severo>1
+           ) %>%
+  #top_n(10,t) %>% 
+  # top_n(-10,P.Value) %>% 
+  arrange(P.Value) %>% 
+  #arrange(desc(no_severo)) %>% 
+  select(ID,Gene.ID,Description,logFC,
+         severo,no_severo,t,P.Value,adj.P.Val,p.order) %>% #slice(1:10)
+  inner_join(all, by="Gene.ID") %>% 
+  inner_join(lg %>% 
+               dplyr::rename(seg.num=n), by="Gene.ID")
+
+sev_d
+```
+
+
+## 6. Top reactive antigens
+
+Writes `15-tab06`.
+
+```{r}
+sev_t <- td %>% 
+  arrange(desc(AveExpr)) %>% 
+  select(ID,Gene.ID,Description,AveExpr,p.order, logFC) %>% 
+  slice(1:pareto_n) %>% 
+  inner_join(all, by="Gene.ID") %>% 
+  inner_join(lg %>% dplyr::rename(seg.num=n), by="Gene.ID")
+
+sev_t
+```
+
+```{r}
+sev_t %>% 
+  select(-p.order,-Species,-seg.num, -logFC) %>% 
+  mutate(product_description = case_when(
+    is.na(Gene.Name) ~ Product.Description,
+    !is.na(Gene.Name) ~ str_c(Product.Description," (",Gene.Name,")")
+  )) %>% 
+  # replace Description (original from AD chips) with PlasmoDB annotations
+  select(-Description,-Product.Description,-Gene.Name) %>% 
+  select(ID,Gene.ID,product_description,everything()) %>% 
+  writexl::write_xlsx("table/15-tab06-severe_unadjusted-top_reactives.xlsx")
+```
+
+
+## 6b. Differentially reactive antigens (unadjusted criteria)
+
+The exposure analysis defines its second facet as `adj.P.Val<0.05 & logFC>1`
+([13-abepisode.Rmd](13-abepisode.Rmd)). In this unadjusted model **no antigen reaches
+BH adjusted p<0.05** (minimum 0.269), so that definition would yield an empty panel.
+
+Instead we use the same selection already driving fig33/fig34 of this script
+(`P.Value<0.05 & abs(logFC)>0.5`), which keeps the whole 30-series internally consistent.
+Panels built from it are labelled "Severe*" and always carry the caption below, so the
+criteria are never mistaken for FDR significance.
+
+```{r}
+sev_df <- td %>%
+  filter(P.Value < 0.05 & abs(logFC) > 0.5) %>%
+  arrange(P.Value) %>%
+  select(ID, Gene.ID, Description, logFC,
+         severo, no_severo, t, P.Value, adj.P.Val, p.order) %>%
+  inner_join(all, by = "Gene.ID") %>%
+  inner_join(lg %>% dplyr::rename(seg.num = n), by = "Gene.ID")
+
+nrow(sev_df) # expected: 6
+sev_df
+
+unadj_caption <- paste0(
+  "*p<0.05 (uncorrected) and absolute log2 fold-change >0.5;\n",
+  " no antigen reaches BH adjusted p<0.05")
+```
+
+
+## 7. Figure 33 — heatmaps (legacy gplots versions)
+
+```{r}
+eset <- eset.VIVAX.SEV.FILTER
+
+s <- td %>% 
+  #filter(adj.P.Val<0.05 & logFC>1 & no_severo>1) %>% 
+  filter(#adj.P.Val<0.05 &
+    # P.Value<0.05
+    P.Value<0.05 & 
+      abs(logFC)>0.5
+    #logFC>1 & 
+    #no_severo>1
+  ) %>%
+  # top_n(-10,P.Value) %>% 
+  arrange(P.Value) %>% 
+  #arrange(desc(no_severo)) %>% 
+  select(ID) %>% as.matrix() 
+
+x <- td %>% 
+  arrange(desc(AveExpr)) %>% 
+  top_n(pareto_n,AveExpr) %>% 
+  arrange(desc(no_severo)) %>% # If diff order at boxplot is achieved, then desactivate this line.
+  select(ID) %>% as.matrix() 
+
+pData(eset) <- biobroom::tidy.ExpressionSet(eset,addPheno = TRUE) %>% 
+  group_by(sample) %>% 
+  dplyr::summarise(sample_median=median(value, na.rm=TRUE)) %>% 
+  full_join(pData(eset) %>% 
+              rownames_to_column() %>% 
+              dplyr::rename(sample=rowname),
+            by="sample") %>% 
+  select(-Study,-Group,-episodio_previo,-edad_CAT, 
+         -expo_CAT, -episodio_previo_num) %>% 
+  arrange(sev_WHO,sample_median) %>% #dplyr::count(sample)
+  as.data.frame() %>% #class()
+  column_to_rownames(var="sample")
+
+y <- pData(eset) %>% rownames_to_column() %>% 
+  select(rowname) %>% as.matrix() %>% as.character()
+
+eset <- eset[c(x,s),y]
+
+aheatmap(exprs(eset), 
+         Rowv = NA, Colv = NA, 
+         annCol = pData(eset) %>% 
+           # mutate(parasitemia_mil=log(parasitemia_mil)) %>% 
+           # 20210827 - remove excessive characteristics
+           select(-(sev_WHO_1:sev_WHO_4),
+                  -sev_WHO_num,
+                  -parasitemia_mil_4,
+                  -parasitemia_mil,
+                  -en_zona_endemica_4,-edad_4) %>% 
+           mutate(sev_WHO=case_when(
+             sev_WHO=="no_severo"~"Non-severe",
+             sev_WHO=="severo"~"Severe")) %>% 
+           dplyr::rename("Median intensity"=sample_median,
+                  "P.vivax malaria"=sev_WHO),
+         filename = "figure/04-fig33-severe_unadjusted-heatmap-nocluster.png",
+         fontsize = 6,
+         width = 6,
+         height = 3
+         #layout = "_"
+)
+
+aheatmap(exprs(eset), 
+         Rowv = TRUE, Colv = NA, 
+         annCol = pData(eset) %>% 
+           # mutate(parasitemia_mil=log(parasitemia_mil)) %>% 
+           # 20210827 - remove excessive characteristics
+           select(-(sev_WHO_1:sev_WHO_4),
+                  -sev_WHO_num,
+                  -parasitemia_mil_4,
+                  -parasitemia_mil,
+                  -en_zona_endemica_4,-edad_4) %>% 
+           mutate(sev_WHO=case_when(
+             sev_WHO=="no_severo"~"Non-severe",
+             sev_WHO=="severo"~"Severe")) %>% 
+           dplyr::rename("Median intensity"=sample_median,
+                  "P.vivax malaria"=sev_WHO),
+         filename = "figure/04-fig33-severe_unadjusted-heatmap-wtcluster.png",
+         fontsize = 6,
+         width = 6,
+         height = 3
+         #layout = "_"
+         )
+```
+
+
+## 8. Top reactive antigens: data for boxplots
+
+```{r}
+pvalue_adj_min <- td %>% 
+  inner_join(s %>% as.data.frame()) %>%
+  select(ID:Description,P.Value,adj.P.Val) %>% 
+  # filter(P.Value<0.05) %>%
+  filter(adj.P.Val==min(adj.P.Val)) %>% 
+  slice(1) %>% 
+  pull(adj.P.Val)
+
+pvalue_adj_max <- td %>% 
+  inner_join(s %>% as.data.frame()) %>%
+  select(ID:Description,P.Value,adj.P.Val) %>% 
+  # filter(P.Value<0.05) %>%
+  filter(adj.P.Val==max(adj.P.Val)) %>% 
+  slice(1) %>% 
+  pull(adj.P.Val)
+
+bh_pvalues_beween <- 
+  paste0(round(pvalue_adj_min,digits = 3), 
+         "-", 
+         round(pvalue_adj_max,digits = 2))
+
+bh_pvalues_beween
+```
+
+```{r, fig.width=5.1,fig.height=4, echo=TRUE}
+eset <- eset.VIVAX.SEV.FILTER
+
+eset_clean_diff_top <- 
+  biobroom::tidy.ExpressionSet(eset,addPheno = TRUE) %>% #count(gene)
+  dplyr::rename(ID="gene") %>% 
+  full_join(td, by = "ID") %>%
+  inner_join(x %>% as.data.frame() %>% 
+              dplyr::mutate(group="Top 10%") %>% 
+              #dplyr::rename(gene="ID") %>% 
+              dplyr::mutate(ID=as.character(ID)),
+            by="ID") %>% 
+  # count(ID)
+  bind_rows(
+    biobroom::tidy.ExpressionSet(eset,addPheno = TRUE) %>% 
+      #count(gene)
+      dplyr::rename(ID="gene") %>% 
+      full_join(td, by = "ID") %>% 
+      inner_join(s %>% as.data.frame() %>% 
+                   dplyr::mutate(group="p-value < 0.05*") %>% 
+                   #dplyr::rename(gene="ID") %>% 
+                   dplyr::mutate(ID=as.character(ID)),
+                 by="ID") #%>% count(ID)
+    ) %>% 
+  # count(ID,group)
+  # unite(group, group.x, group.y) %>% 
+  # mutate(group=stringr::str_replace(group,"NA_(.)", "\\1")) %>% 
+  # mutate(group=stringr::str_replace(group,"(.)_NA", "\\1")) %>% 
+  mutate(group=forcats::fct_relevel(group,"Top 10%")) %>%
+  # filter(group!="NA") %>% 
+  inner_join(all, by="Gene.ID") %>% 
+  inner_join(lg %>% dplyr::rename(seg.num=n), by="Gene.ID") %>% 
+  # unite(id.name, Product.Description,Gene.Name, 
+  #       sep = " / ", remove = FALSE) %>%
+  unite(id.name, Gene.Name, Gene.ID, sep = " / ", remove = FALSE) %>% 
+  mutate(id.name=str_replace(id.name,"NA / ","")) %>% 
+  mutate(id.name=str_replace(id.name,"/","-")) %>% 
+  mutate(sev_WHO=fct_rev(sev_WHO)) #%>% 
+  # test zone
+  # mutate(id.name=fct_reorder(.f = id.name,
+  #                            .x = value,
+  #                            .fun = mean)) %>%
+  # #                            .fun = median)) %>%
+  # mutate(id.name=fct_reorder(.f = id.name,
+  #                            .x = no_severo,
+  #                            .fun = mean))
+```
+
+
+## 9. Figures 33 and 34 — heatmap and boxplot (ggplot)
+
+Counterparts of `04-fig23` / `04-fig24` (exposure).
+
+```{r}
+eset_clean_diff_top_sub <- eset_clean_diff_top %>% 
+  select(id.name,sample,value,sev_WHO,group,ID) %>% 
+  mutate(id.name=case_when(
+    ID=="PVX_099980_1o1_S2.504" ~ "MSP1.S2 - PVX_099980",
+    ID=="PVX_099980_1o1_S1.793" ~ "MSP1.S1 - PVX_099980",
+    TRUE ~ id.name))
+
+eset_clean_diff_top_sub_arrange <- eset_clean_diff_top_sub %>%
+  select(id.name,value,sample) %>% 
+  group_by(sample) %>% 
+  dplyr::summarise(sum_value = median(value,na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  arrange(sum_value)
+
+eset_clean_diff_top_sub_antigen <- eset_clean_diff_top_sub %>% 
+  select(id.name,value) %>% 
+  group_by(id.name) %>% 
+  dplyr::summarise(sum_antigen = median(value,na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  arrange(sum_antigen)
+
+eset_clean_diff_top_sub %>% 
+  left_join(eset_clean_diff_top_sub_arrange) %>%
+  left_join(eset_clean_diff_top_sub_antigen) %>% 
+  mutate(sample = fct_reorder(.f = sample,
+                               .x = sum_value,
+                               .fun = mean),
+         id.name = fct_reorder(.f = id.name,
+                               .x = sum_antigen,
+                               .fun = mean)) %>% 
+  mutate(sev_WHO = fct_rev(sev_WHO)) %>% 
+  mutate(sev_WHO = fct_recode(sev_WHO, 
+                              "Severe" = "severo", 
+                              "Non-severe" = "no_severo")) %>% 
+  ggplot(aes(x = sample,y = id.name, fill = value)) +
+  geom_tile() +
+  facet_grid(group~sev_WHO,
+             scale = 'free', space = 'free') +
+  colorspace::scale_fill_continuous_diverging(
+    name="Antigen\nreactivity",
+    mid = 1,
+    palette = "Blue-Red 3",
+    # begin = 0.2
+    ) +
+  labs(y = NULL, x=NULL,
+       caption = paste0("*BH adjusted p-values between ",
+                        bh_pvalues_beween, 
+                        ",\n and absolute log2 fold-change >0.5")) + 
+  theme(axis.text.x = element_text(angle = 90, 
+                                   vjust = 0.5, 
+                                   hjust=1,
+                                   size=5),
+        axis.text.y = element_text(size=7),
+        plot.caption = element_text(hjust = 0),
+        plot.caption.position =  "plot")
+
+ggsave("figure/04-fig33-severe_unadjusted-heatmap-nocluster-ggplot.png",
+       height = 6,width = 6,dpi = "retina")
+```
+
+```{r}
+eset_clean_diff_top_sub %>%
+  left_join(eset_clean_diff_top_sub_antigen) %>% 
+  mutate(id.name = fct_reorder(.f = id.name,
+                               .x = sum_antigen,
+                               .fun = mean)) %>% 
+  # All sorted w.r.t. Case mean reactivity
+  ggplot(aes(x = id.name,
+             y = value,
+             fill = sev_WHO))+
+  geom_boxplot()+
+  #geom_point() +
+  facet_grid(group~.,scales = "free", space = "free") +
+  colorspace::scale_fill_discrete_qualitative(
+    name="P. vivax\nmalaria",
+    palette="Set 3",
+    limits=c("no_severo","severo"),
+    labels=c("Non-severe", "Severe"),
+    rev=TRUE
+  ) +
+  theme_bw() +
+  ylab("Antigen reactivity") +
+  xlab("") +
+  labs(caption = paste0("*BH adjusted p-values between ",
+                        bh_pvalues_beween, 
+                        ",\n and absolute log2 fold-change >0.5")) +
+  coord_flip() +
+  theme(plot.caption = element_text(hjust = 0),
+        plot.caption.position =  "plot")
+ggsave("figure/04-fig34-severe_unadjusted-boxplot_highrve.png",
+       height = 5,width = 6,dpi = "retina")
+```
+
+```{r}
+eset_clean_diff_top_sub <- eset_clean_diff_top %>% 
+  select(id.name,sample,value,sev_WHO,group,ID) %>% 
+  mutate(id.name=case_when(
+    ID=="PVX_099980_1o1_S2.504" ~ "MSP1.S2 - PVX_099980",
+    ID=="PVX_099980_1o1_S1.793" ~ "MSP1.S1 - PVX_099980",
+    TRUE ~ id.name))
+
+eset_clean_diff_top_sub_arrange <- eset_clean_diff_top_sub %>%
+  select(id.name,value,sample) %>% 
+  group_by(sample) %>% 
+  dplyr::summarise(sum_value = median(value,na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  arrange(sum_value)
+
+eset_clean_diff_top_sub_antigen <- eset_clean_diff_top_sub %>% 
+  select(id.name,value) %>% 
+  group_by(id.name) %>% 
+  dplyr::summarise(sum_antigen = median(value,na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  arrange(sum_antigen)
+
+severe_heatmap <- eset_clean_diff_top_sub %>% 
+  left_join(eset_clean_diff_top_sub_arrange) %>%
+  left_join(eset_clean_diff_top_sub_antigen) %>% 
+  mutate(sample = fct_reorder(.f = sample,
+                               .x = sum_value,
+                               .fun = mean),
+         id.name = fct_reorder(.f = id.name,
+                               .x = sum_antigen,
+                               .fun = mean)) %>% 
+  mutate(sev_WHO = fct_rev(sev_WHO)) %>% 
+  mutate(sev_WHO = fct_recode(sev_WHO, 
+                              "Severe" = "severo", 
+                              "Non-severe" = "no_severo")) %>% 
+  # key removal
+  filter(group!="Top 10%") %>% 
+  ggplot(aes(x = sample,y = id.name, fill = value)) +
+  geom_tile() +
+  facet_grid(group~sev_WHO,
+             scale = 'free', space = 'free') +
+  colorspace::scale_fill_continuous_diverging(
+    name="Antigen\nreactivity",
+    mid = 1,
+    palette = "Blue-Red 3",
+    # begin = 0.2
+    ) +
+  labs(y = NULL, x=NULL,
+       caption = paste0("*BH adjusted p-values between ",
+                        bh_pvalues_beween, 
+                        ",\n and absolute log2 fold-change >0.5")) + 
+  theme(axis.text.x = element_text(angle = 90, 
+                                   vjust = 0.5, 
+                                   hjust=1,
+                                   size=5),
+        plot.caption = element_text(hjust = 0),
+        plot.caption.position =  "plot"#,
+        # axis.text.y = element_text(size=7)
+        )
+
+severe_heatmap
+ggsave("figure/04-fig33-severe_unadjusted-heatmap-nocluster-ggplot-severe.png",
+       height = 3.25,width = 6,dpi = "retina")
+```
+
+```{r}
+severe_boxplot <- eset_clean_diff_top_sub %>%
+  left_join(eset_clean_diff_top_sub_antigen) %>% 
+  mutate(id.name = fct_reorder(.f = id.name,
+                               .x = sum_antigen,
+                               .fun = mean)) %>% 
+  # key removal
+  filter(group!="Top 10%") %>% 
+  # All sorted w.r.t. Case mean reactivity
+  ggplot(aes(x = id.name,
+             y = value,
+             fill = sev_WHO))+
+  geom_boxplot()+
+  #geom_point() +
+  facet_grid(group~.,scales = "free", space = "free") +
+  colorspace::scale_fill_discrete_qualitative(
+    name="P. vivax\nmalaria",
+    palette="Set 3",
+    limits=c("no_severo","severo"),
+    labels=c("Non-severe", "Severe"),
+    rev=TRUE
+  ) +
+  theme_bw() +
+  ylab("Antigen reactivity") +
+  xlab("") +
+  labs(caption = paste0("*BH adjusted p-values between ",
+                        bh_pvalues_beween, 
+                        ",\n and absolute log2 fold-change >0.5")) +
+  coord_flip()
+
+severe_boxplot +
+  theme(plot.caption = element_text(hjust = 0),
+        plot.caption.position =  "plot")
+ggsave("figure/04-fig34-severe_unadjusted-boxplot_highrve-severe.png",
+       height = 3,width = 6,dpi = "retina")
+```
+
+```{r}
+severe_heatmap +
+  theme(axis.text.x = element_text(angle = 90, 
+                                   vjust = 0.5, 
+                                   hjust=1,
+                                   size=5),
+        axis.text.y = element_text(size=9)) +
+  labs(caption=NULL) +
+  severe_boxplot +
+  theme(plot.caption = element_text(hjust = 0),
+        plot.caption.position =  "plot") +
+  plot_layout(ncol = 1) +
+  plot_annotation(tag_levels = "A")
+ggsave("figure/04-fig34-severe_unadjusted-mix-boxplot_heatmap.png",
+       height = 5,width = 7,dpi = "retina")
+```
+
+
+## 10. Breadth and intensity of response
+
+Writes `15-tab04` and `15-tab05`.
+
+```{r}
+eset <- eset.VIVAX.SEV.FILTER
+
+fin <- biobroom::tidy.ExpressionSet(eset,addPheno = TRUE) %>% 
+  group_by(sample) %>% 
+  # dplyr::summarise(sample_mean=mean(value, na.rm=TRUE), 
+  # cambio por exploracion de distribuciones!
+  dplyr::summarise(sample_mean=median(value, na.rm=TRUE),
+                   sample_freq=(sum(value>1, na.rm=TRUE)#*100/n()
+                                )) %>% 
+  full_join(pData(eset) %>% 
+              rownames_to_column() %>% 
+              dplyr::rename(sample=rowname),
+            by="sample") %>% 
+  select(-Study,-Group) %>% 
+  mutate(episodio_previo=forcats::fct_relevel(episodio_previo,
+                                              "con")) %>% 
+  mutate(sev_WHO=forcats::fct_relevel(sev_WHO,"no_severo"))
+
+#biobroom::tidy.ExpressionSet(eset,addPheno = TRUE) %>% 
+#filter(sample=="LIM2071") %>% select(value) %>% filter(value > 1)
+```
+
+```{r}
+## Primero, Prueba de Hipótesis para comparar varianzas:
+#fin %>% var.test(sample_freq ~ sev_WHO, data = .) %>% broom::tidy()
+## Rpta: Bajo n.s. 0.05, F cae en Región de no-Rechazo de Hipótesis Nula (RnoRHo)
+## Conclusión: Supuesto de igualdad de varianzas poblacionales SÍ es válido
+## Segundo, Prueba de Hipótesis para comparar medias:
+j <- fin %>% 
+  mutate(sev_WHO=fct_relevel(sev_WHO,"severo")) %>% 
+  # count(sev_WHO)
+  t.test(sample_freq ~ sev_WHO, data = ., var.equal=TRUE) %>% 
+  broom::tidy() %>% #%>% format(digits=2)
+  mutate(test="breadth") %>% 
+  select(test,everything())
+
+## Primero, Prueba de Hipótesis para comparar varianzas
+#fin %>% var.test(sample_mean ~ sev_WHO, data = .) %>% broom::tidy()
+## Rpta: Bajo n.s. 0.05, F cae en Región de no-Rechazo de Hipótesis Nula (RnoRHo)
+## Conclusión: Supuesto de igualdad de varianzas poblacionales SÍ es válido
+## Segundo, Prueba de Hipótesis para comparar medias:
+k <- fin %>%
+  mutate(sev_WHO=fct_relevel(sev_WHO,"severo")) %>% 
+  # count(sev_WHO)
+  t.test(sample_mean ~ sev_WHO, data = ., var.equal=TRUE) %>% 
+  broom::tidy() %>% #%>% format(digits=2)
+  mutate(test="intensity") %>% 
+  select(test,everything()) #%>% format(digits=2)
+```
+
+```{r}
+
+fin %>% 
+  compareGroups(formula = sev_WHO ~ sample_freq + sample_mean,
+                data = .) %>% 
+  createTable(sd.type = 2,digits = 2) %>% 
+  export2xls("table/15-tab05-severe_unadjusted-subject_response.xls")
+
+j %>% 
+  union_all(k) %>% 
+  writexl::write_xlsx(
+    "table/15-tab04-severe_unadjusted-subject_response.xlsx")
+```
+
+
+## 11. Figure 31 — subject-level response
+
+Counterpart of `04-fig21` (exposure).
+
+```{r, fig.height=6, fig.width=3}
+
+# sources:
+# https://gist.github.com/benmarwick/5cfeda1d20ff9ab3231a5de8fac36213
+# https://stackoverflow.com/a/60153154
+# https://stackoverflow.com/a/5294214
+
+r_df <- j$parameter %>% format(digits=2)
+r_tstat <- j$statistic %>% format(digits=2)
+r_pvalue <- if_else(condition = j$p.value<0.001,
+                    true = "<0.001",
+                    false = paste0("=",j$p.value %>% 
+                                     format(digits=3)))
+# r_one <- bquote(expression(t[.(r_df)]==.(r_tstat)* ", p" * .(r_pvalue) ) )
+r_one <- paste0("p",r_pvalue)
+
+
+r_severe_plot_01 <- fin %>% 
+  ggplot(aes(sev_WHO,sample_freq)) +
+  geom_violin(alpha=0,lwd=0.4,draw_quantiles = c(0.25,0.75)) +
+  geom_violin(alpha=0,lwd=0.8,draw_quantiles = c(0.5)) +
+  ggbeeswarm::geom_quasirandom(method = "tukeyDense",alpha=0.2) +
+  scale_x_discrete(labels = c("Non-severe","Severe")) +
+  xlab("P. vivax malaria") + 
+  ylab("No. of Reactive Antigens") +
+  labs(title = r_one) + 
+  theme_bw()
+
+s_df <- k$parameter %>% format(digits=2)
+s_tstat <- k$statistic %>% format(digits=3)
+s_pvalue <- if_else(condition = k$p.value<0.001,
+                    true = "<0.001",
+                    false = paste0("=",k$p.value %>% 
+                                     format(digits=3)))
+# s_one <- bquote(expression(t[.(s_df)]==.(s_tstat)* ", p" * .(s_pvalue) ) )
+s_one <- paste0("p",s_pvalue)
+
+s_severe_plot_01 <- fin %>% 
+  ggplot(aes(sev_WHO,sample_mean)) +
+  geom_violin(alpha=0,lwd=0.4,draw_quantiles = c(0.25,0.75)) +
+  geom_violin(alpha=0,lwd=0.8,draw_quantiles = c(0.5)) +
+  ggbeeswarm::geom_quasirandom(method = "tukeyDense",alpha=0.2) +
+  scale_x_discrete(labels = c("Non-severe","Severe")) +
+  xlab("P. vivax malaria") + 
+  ylab("Median Antigen Reactivity") +
+  labs(title = s_one) + 
+  theme_bw()
+
+severe_subject_a <- r_severe_plot_01
+severe_subject_b <- s_severe_plot_01
+
+severe_subject_a +
+  severe_subject_b +
+  patchwork::plot_annotation(tag_levels = "A")
+ggsave("figure/04-fig31-severe_unadjusted-subject_response.png",
+       height = 3,width = 6,dpi = "retina")
+```
+
+
+## 12. Figure 31 — mix of subject and antigen panels
+
+Same layout as `04-fig21-exposure_compare-mix-subject_antigen.png`:
+A/B subject level, C/D antigen level — all unadjusted.
+
+```{r, fig.height=6.5, fig.width=7}
+severe_subject_a +
+  severe_subject_b +
+  severe_antigen_a +
+  severe_antigen_b +
+  plot_layout(ncol = 2, nrow = 2) +
+  plot_annotation(tag_levels = "A")
+ggsave("figure/04-fig31-severe_unadjusted-mix-subject_antigen.png",
+       height = 6.5, width = 7, dpi = "retina")
+```
+
+
+## 13. Figure 35 — SNP variability
+
+Counterpart of `04-fig25` (exposure).
+
+```{r}
+a <- sev_t %>% 
+  #dplyr::mutate(summary.db="Top 10%") %>%
+  dplyr::mutate(summary.db="Top 10%") %>%  
+  #dplyr::count(TM.Domains.p)
+  select(ID, summary.db, Gene.ID,Gene.Name,
+         NonSyn_Syn.SNP.Ratio.All.Strains,
+         Total.SNPs.All.Strains,
+         Transcript.Length,
+         Ortholog.count,AveExpr) %>% 
+  dplyr::rename(intensity=AveExpr) %>% 
+  # fixed facet order, matching 04-fig25/04-fig26: Top 10% first
+  dplyr::mutate(summary.db = factor(summary.db,
+                                    levels = c("Top 10%", "Severe*")))
+```
+
+Second facet: the unadjusted differentially reactive set (see section 6b).
+
+```{r}
+b <- sev_df %>%
+  dplyr::mutate(summary.db = "Severe*") %>%
+  select(ID, summary.db, Gene.ID, Gene.Name,
+         NonSyn_Syn.SNP.Ratio.All.Strains,
+         Total.SNPs.All.Strains,
+         Transcript.Length,
+         Ortholog.count, severo) %>%
+  dplyr::rename(intensity = severo) %>%
+  dplyr::mutate(summary.db = factor(summary.db,
+                                    levels = c("Top 10%", "Severe*")))
+```
+
+```{r}
+antigen_plot_a <- 
+  rbind(a, b
+  ) %>% 
+  ggplot(aes(x = log2(NonSyn_Syn.SNP.Ratio.All.Strains),
+             y = Total.SNPs.All.Strains/Transcript.Length)) +
+  geom_point(aes(#size=intensity,
+                 colour=intensity),
+             size=3) + 
+  colorspace::scale_color_continuous_sequential(
+    name="Mean\nantigen\nreactivity",
+    palette = "Reds",
+    begin = 0.2) +
+  scale_size_binned(name=NULL) +
+  ggrepel::geom_text_repel(
+    data = rbind(a, b
+    ) %>% 
+      replace_na(list(Gene.Name="na")) %>% 
+      dplyr::mutate(
+        Gene.Name=ifelse(Gene.Name=="na",Gene.ID,Gene.Name),
+        Gene.Name=ifelse(
+          ID=="PVX_099980_1o1_S2.504","MSP1.S2",Gene.Name),
+        Gene.Name=ifelse(
+          ID=="PVX_099980_1o1_S1.793","MSP1.S1",Gene.Name)
+        ) %>%
+      # one label per gene per facet
+      distinct(Gene.Name, summary.db, .keep_all = TRUE)
+    , 
+    aes(label=Gene.Name),
+    size = 3) +
+  facet_grid(.~summary.db) + 
+  coord_trans(y = "log10") +
+  #geom_vline(aes(xintercept=0), lty=3, col="red") #+ 
+  # ylab("Total SNPs (length-normalized)")+
+  # xlab("NonSyn/Syn SNP ratio (log2-transformed)")+
+  # ylab("SNPs per Transcript length ratio")+
+  ylab( expression(log[10]~SNPs~per~Transcript~length~ratio) ) +
+  # xlab("log2 NonSyn/Syn SNP ratio")+
+  xlab( expression(log[2]~NonSyn/Syn~SNP~ratio) ) +
+  labs(caption = unadj_caption) +
+  #coord_flip() # ORDENAR eje de proteínas!!!!
+  theme(
+    plot.caption = element_text(hjust = 0),
+    plot.caption.position = "plot",
+    strip.background = element_rect(
+      colour = "black"#, fill = "white"
+    ),
+    strip.text.x = element_text(
+      colour = "black",size = 12#, face = "bold"
+    )) +
+  guides(size = guide_legend(reverse=T),
+         color = guide_colorbar(order = 1))
+
+antigen_plot_a
+ggsave("figure/04-fig35-severe_unadjusted-variability.png",
+       height = 4.5,width = 8,dpi = "retina")
+```
+
+
+## 14. Figure 36 — transcription pattern
+
+Counterpart of `04-fig26` (exposure).
+
+```{r, message=FALSE}
+rna <- readr::read_tsv("data/04-listgit.tsv") %>% #colnames() %>% #class()
+  #make.names(unique = TRUE) %>% 
+  rename_all(
+      funs(
+        #stringr::str_to_lower(.) %>%
+        stringr::str_replace_all(., '\\s', '\\.') %>% 
+        stringr::str_replace_all(., '\\[|\\]', '') %>% 
+        stringr::str_replace_all(., '\\#.', '') %>% 
+        stringr::str_replace_all(., 'Computed.', '') %>% 
+        stringr::str_replace_all(., '\\/', '\\_') %>% 
+        stringr::str_replace_all(., '(smru\\d..-.smru)', 's') %>% 
+        stringr::str_replace_all(., '.hours', 'h')
+      )
+  ) %>% 
+  select(-source_id,-...33#-X18
+         ) %>% 
+  dplyr::rename(Gene.Name=Gene.Name.or.Symbol) %>% 
+  dplyr::mutate_all(
+    funs(
+      stringr::str_replace_all(.,"N/A",replacement = NA_character_)
+    )) %>% 
+  dplyr::mutate(
+    SignalP.Scores=stringr::str_replace(SignalP.Scores, "^NN.{0,}","SP")) %>% 
+  dplyr::mutate(
+    NonSyn_Syn.SNP.Ratio.All.Strains=
+      as.numeric(NonSyn_Syn.SNP.Ratio.All.Strains),
+    Total.SNPs.All.Strains=as.numeric(Total.SNPs.All.Strains),
+    Transcript.Length=as.numeric(Transcript.Length),
+    Ortholog.count=as.numeric(Ortholog.count)) %>% 
+  # dplyr::mutate(
+  #   SignalP=stringr::str_replace(SignalP.Scores, "^NN.{0,}","SP")) %>%
+  #group_by(SignalP.Scores,SignalP) %>% dplyr::count()
+  dplyr::rename(SignalP=SignalP.Scores) %>% 
+  dplyr::mutate(
+    Gene.Name= ifelse(Gene.ID == "PVX_003775", "MSP4", Gene.Name)) %>%
+  dplyr::mutate(
+    Gene.Name= ifelse(Gene.ID == "PVX_003770", "MSP5", Gene.Name)) %>% 
+  dplyr::mutate(
+    Gene.Name= ifelse(Gene.ID == "PVX_097625", "MSP8", Gene.Name)) %>% 
+  dplyr::mutate(
+    Gene.Name= ifelse(Gene.ID == "PVX_114145", "MSP10", Gene.Name)) %>% 
+  dplyr::mutate(
+    Gene.Name= ifelse(Gene.ID == "PVX_116780", "SFT2", Gene.Name)) %>% 
+  select(-(Ortholog.count:Transcripts))
+#lg
+tail(rna)
+#raw %>% filter(Gene.ID=="PVX_003775")#only_2o2 --> IS THIS SUGGESTING A MISTAKE IN ID TIPYING? --> COMPARE!
+#raw %>% filter(stringr::str_detect(Description, "MSP7"))
+```
+
+```{r,fig.height=5.3,fig.width=10}
+rna_dt <- rbind(
+  # same unadjusted selection as fig33/fig34 and the fig35 second facet
+  sev_df %>% 
+    mutate(subset="diff") %>% 
+    select(ID,Gene.ID,subset,severo,logFC) %>% #
+    dplyr::rename(intensity=severo),
+  sev_t %>% 
+    mutate(subset="atop") %>% 
+    select(ID,Gene.ID,subset,AveExpr,logFC) %>% #,logFC
+    dplyr::rename(intensity=AveExpr)
+  ) %>% 
+  inner_join(rna,by = "Gene.ID") %>% 
+  gather(rna,fpkm,-(ID:Gene.Name)) %>% 
+  separate(rna,c("rna_s","rna_t")) %>% #dplyr::count(rna_t)
+  dplyr::mutate(rna_t=stringr::str_replace(rna_t,"h",""),
+                rna_t=as.numeric(rna_t),
+                fpkm=as.numeric(fpkm)) %>% 
+  dplyr::mutate(fpkm=log2(fpkm)) %>% filter(fpkm!="-Inf") %>% 
+  filter(rna_s=="s1") %>% 
+  unite(id.name, Gene.Name, Gene.ID, sep = " / ", remove = FALSE) %>%
+  #unite(id.name, id.name, p.order, sep = " / ", remove = FALSE)  %>% 
+  #dplyr::mutate(id.name= ifelse(ID == "PVX_003775_2o2.150", "MSP4. / PVX_003775", id.name))
+  dplyr::mutate(
+    subset= forcats::fct_recode(
+      subset, 
+      "Severe*"="diff", 
+      "Top 10%"="atop"))
+```
+
+```{r}
+# rna_dt_last <- rna_dt %>% 
+#   # dplyr::count(subset)
+#   filter(subset == "Top 10%") %>% 
+#   group_by(id.name) %>% 
+#   dplyr::summarise(last = dplyr::last(fpkm)) %>% 
+#   mutate(id.name=str_replace(id.name,"NA / ","")) %>% 
+#   mutate(id.name=str_replace(id.name,"(.+) / (.+)","\\2 - \\1"))
+
+# both facets are kept: "Top 10%" and "Severe*"
+rna_dt_subset <- rna_dt %>% 
+  mutate(id.name=str_replace(id.name,"NA / ","")) %>%
+  mutate(id.name=str_replace(id.name,"(.+) / (.+)","\\1 - \\2")) %>%
+  dplyr::mutate(
+    id.name=case_when(
+      ID=="PVX_099980_1o1_S2.504" ~ "MSP1.S2 - PVX_099980",
+      ID=="PVX_099980_1o1_S1.793" ~ "MSP1.S1 - PVX_099980",
+      TRUE ~ id.name))
+```
+
+```{r}
+antigen_plot_b <- rna_dt_subset %>% 
+  ggplot(aes(x = rna_t,
+             y = fpkm,
+             group=id.name,
+             colour=intensity)) +
+  #geom_point() + 
+  geom_point() + theme_bw() +
+  geom_smooth(#method = "lm", 
+    se = FALSE) +
+  # scale_y_continuous(sec.axis = dup_axis(
+  #   breaks = rna_dt_last$last,
+  #   labels = rna_dt_last$id.name,
+  #   name = NULL,
+  #   guide = guide_axis(n.dodge=2))) +
+  # guides(color="none") #+
+  colorspace::scale_color_continuous_sequential(
+    name="Mean\nantigen\nreactivity",
+    palette = "Reds",
+    begin = 0.2) +
+  # viridis::scale_color_viridis(#discrete = T,
+  #                              option = "inferno") +
+  coord_cartesian(
+    xlim = c(min(rna_dt$rna_t), 
+             max(rna_dt$rna_t) + 15)) +
+  facet_wrap(.~subset,scales = "free") +
+  ggrepel::geom_text_repel(
+    data=subset(rna_dt_subset,
+                rna_t == max(rna_t)),
+    aes(label=id.name),
+    color = "black",
+    size = 3,
+    # fontface = 'bold',
+    nudge_x = 45,
+    direction = "y",
+    # box.padding = unit(.08, "lines"),
+    # segment.color = NA
+  ) +
+  scale_x_continuous(breaks=seq(6, 48, by = 6)) +
+  # theme(legend.position = "none") +
+  xlab("Time (hours)") +
+  ylab("FPKM") +
+  labs(
+    title="Transcription profile of antigens during intraerythrocytic cycle",
+    caption = "Data from Zhu et al. 2016") +
+  #coord_trans(y = "log10")
+  theme(strip.background = element_rect(
+    colour = "black"#, fill = "white"
+  ),
+  strip.text.x = element_text(
+    colour = "black",size = 12#, face = "bold"
+  ))
+
+# antigen_plot_b
+# ggsave("figure/04-fig36-severe_unadjusted-transcription.png",
+#        height = 5,width = 6,dpi = "retina")
+```
+
+```{r}
+rna_dt_subset_arrange <- rna_dt_subset %>% 
+  select(id.name,fpkm,rna_t) %>% 
+  group_by(id.name) %>% 
+  filter(fpkm == max(fpkm)) %>% 
+  ungroup() %>% 
+  arrange(rna_t,fpkm) %>% 
+  dplyr::rename(rna_t_max=rna_t) %>% 
+  select(-fpkm)
+
+antigen_plot_c_top <- rna_dt_subset %>% 
+  left_join(rna_dt_subset_arrange) %>% 
+  mutate(rna_t = as.factor(rna_t),
+         id.name = fct_reorder(.f = id.name,
+                               .x = -rna_t_max,
+                               .fun = mean)) %>%
+  ggplot(aes(x = rna_t,y = id.name, fill = fpkm)) +
+  geom_tile() +
+  facet_wrap(.~subset,scales = "free") +
+  colorspace::scale_fill_continuous_diverging(
+    name="FPKM",
+    mid = 4,
+    palette = "Blue-Red 3",
+    # begin = 0.2
+    ) +
+  labs(x="Time", y=NULL,
+       # title="Intraerythrocytic cycle Transcription profile",
+       # subtitle = "Data from Zhu et al. 2016",
+       caption = paste0("FPKM = Fragments Per Kilobase Million\n",
+                        unadj_caption)) +
+  theme(
+    plot.caption = element_text(hjust = 0),
+    plot.caption.position = "plot",
+    axis.text.y = element_text(size=11),
+    axis.text.x = element_text(size=12),
+    strip.background = element_rect(
+      colour = "black"#, fill = "white"
+    ),
+    strip.text.x = element_text(
+      colour = "black",size = 12#, face = "bold"
+    ))
+
+antigen_plot_c_top
+ggsave("figure/04-fig36-severe_unadjusted-transcription-heatmap.png",
+       height = 4,width = 8,dpi = "retina")
+
+antigen_plot_a +
+  # antigen_plot_b +
+  antigen_plot_c_top +
+  plot_layout(widths = c(1.3,1)) +
+  plot_annotation(tag_levels = "A") #+
+ggsave("figure/04-fig36-severe_unadjusted-mix-variable_transcript.png",
+  # plot_layout(guides = 'collect')
+       height = 4.5,width = 15,dpi = "retina")
+```
+
+
+## end
+
+```{r}
+
+```
