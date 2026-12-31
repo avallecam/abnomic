@@ -1028,6 +1028,77 @@ ggsave("figure/04-fig35-severe_unadjusted-variability.png",
 ```
 
 
+## 13b. Protein features table
+
+Counterpart of the exposure figures `04-fig27` (signal peptide / transmembrane domain) and
+`04-fig28` (GO cellular component treemap), reported as a single table instead.
+
+A table rather than figures because the whole comparison is a handful of counts: the two groups
+are Top 10% (n=16) and the unadjusted `Severe*` set (n=6), and only 6 and 3 of them respectively
+carry any GO annotation. A treemap over three annotated antigens would be dominated by its
+"(Missing)" block.
+
+**No p-value column.** With 16 against 6 antigens every test falls between 0.60 and 1.00 and is
+badly underpowered, so the table is descriptive only. `compareGroups()` still computes the tests
+internally, hence `warning=FALSE` on the chunk.
+
+Note also that the Top 10% set is chosen by `AveExpr`, which does not depend on the model, so it is
+the same 16 antigens the exposure analysis uses. It is a fixed reference column, not an
+independently derived comparison group.
+
+```{r, warning=FALSE}
+protein_feature_set <- function(data, group_label) {
+  data %>%
+    transmute(
+      ID,
+      group = group_label,
+      # NA in SignalP means PlasmoDB reported "N/A", i.e. no signal peptide predicted
+      `Signal peptide`        = if_else(is.na(SignalP), "absent", "present"),
+      `Transmembrane domain`  = if_else(as.numeric(TM.Domains) > 0, "present", "absent"),
+      # each distinct GO.Components string is one category, as 04-fig28 also treats it
+      `GO cellular component` = replace_na(GO.Components, "(not annotated)"))
+}
+
+protein_features <- bind_rows(
+  protein_feature_set(sev_t,  "Top 10%"),
+  protein_feature_set(sev_df, "Severe*")) %>%
+  mutate(group = factor(group, levels = c("Top 10%", "Severe*")),
+         # keep the unannotated antigens as the last row, not alphabetised among the terms
+         `GO cellular component` = fct_relevel(factor(`GO cellular component`),
+                                               "(not annotated)", after = Inf))
+
+protein_features_table <- protein_features %>%
+  # max.xlev > 5 is required, otherwise compareGroups silently drops the GO variable
+  compareGroups(formula = group ~ `Signal peptide` + `Transmembrane domain` +
+                  `GO cellular component`,
+                data = ., max.xlev = 20) %>%
+  createTable(show.p.overall = FALSE)
+
+protein_features_table
+
+protein_features_path <- "table/15-tab07-severe_unadjusted-protein_features.xls"
+
+protein_features_table %>%
+  export2xls(protein_features_path)
+
+# createTable() takes no caption and export2xls() writes only the table body,
+# so the caveats are added back as a second sheet. (export2xls writes xlsx
+# content under a .xls name, as elsewhere in this project.)
+writexl::write_xlsx(
+  list(`Protein features` = readxl::read_xlsx(protein_features_path),
+       Notes = tibble::tibble(Note = c(
+         "Descriptive comparison only: no significance test is reported.",
+         "Group sizes (16 vs 6) leave any test badly underpowered.",
+         paste("Top 10%: highest mean reactivity (AveExpr); does not depend on",
+               "the model, and is the same antigen set used by the exposure analysis."),
+         paste("Severe*: p<0.05 (uncorrected) and absolute log2 fold-change >0.5;",
+               "no antigen reaches BH adjusted p<0.05."),
+         paste("GO cellular component: each distinct PlasmoDB string is one category,",
+               "as in 04-fig28. '(not annotated)' = PlasmoDB reported N/A.")))),
+  protein_features_path)
+```
+
+
 ## 14. Figure 36 — transcription pattern
 
 Counterpart of `04-fig26` (exposure).
