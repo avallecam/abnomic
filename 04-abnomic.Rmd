@@ -28,6 +28,7 @@ knitr::opts_chunk$set(echo = TRUE, #fig.path = "01-",
                       warning = FALSE)
 # knitr::opts_knit$set(root.dir = '../.')
 options(width = 90) # expand limits of CONSOLE output
+options(biobroom.return = "data.frame") # biobroom calls dplyr::tbl_df(), now defunct
 ```
 
 ## Microarray Data Analysis

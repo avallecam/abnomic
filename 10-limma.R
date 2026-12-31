@@ -1,4 +1,5 @@
 library(tidyverse)
+options(biobroom.return = "data.frame") # biobroom calls dplyr::tbl_df(), now defunct
 
 # kasper tutorial ---------------------------------------------------------
 # https://kasperdanielhansen.github.io/genbioconductor/html/limma.html
